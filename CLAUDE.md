@@ -52,6 +52,7 @@ Wayland scrolling screenshot tool for wlroots-based compositors. Three-stage pip
 3. **stitch.rs** — Merges overlapping frames. Two-phase algorithm:
    - **Scroll detection**: For every row in prev frame, find best-matching row in next (sampled SAD), vote on implied offset. Content rows overwhelm ambiguous blank rows.
    - **Seam finding**: Within overlap, cut at the row where both frames are most pixel-similar (full-width SAD, middle 80% of overlap).
+   - Performance: scroll detection is O(h²) row comparisons per pair, so it runs on packed sampled rows (`RowSamples`), bounds each SAD by the vote threshold / current best (early exit), memoizes identical prev rows, and processes pairs in parallel (`par_map`). These are exact — output must stay byte-identical to the naive scan.
    - Slices are assembled: frame 1 up to `scroll+seam`, each subsequent frame from its seam row to the next frame's `scroll+seam`, last frame to bottom.
 
 ## Wayland Protocols
