@@ -7,9 +7,12 @@
 //!      wins.  With ~600+ content rows voting, ambiguous blank/separator rows
 //!      are overwhelmed by unique content rows (player names, text, etc.).
 //!
-//!   2. **Seam finding**: within the overlap region, find the row where both
-//!      frames are most pixel-similar (full-width SAD) and cut there, hiding
-//!      any rendering differences at the stitch boundary.
+//!   2. **Static bands**: rows at the top and bottom that never move (fixed
+//!      headers, toolbars, footers) are detected so no cut lands in them.
+//!
+//!   3. **Seam finding**: within the overlap of the scrolling area, find the
+//!      row where both frames are most pixel-similar (full-width SAD) and cut
+//!      there, hiding any rendering differences at the stitch boundary.
 
 use anyhow::{anyhow, Result};
 use image::RgbaImage;
@@ -192,16 +195,39 @@ fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     results.into_iter().map(|(_, r)| r).collect()
 }
 
+// ── Static bands ─────────────────────────────────────────────────────────────
+
+/// Number of rows at the top and bottom that are identical, in place, across
+/// every consecutive pair of frames: fixed headers and footers, which appear in
+/// each frame but must appear only once in the output.
+fn static_bands(frames: &[RgbaImage]) -> (u32, u32) {
+    let h = frames.iter().map(|f| f.height()).min().unwrap_or(0);
+    let (mut top, mut bottom) = (h, h);
+    for pair in frames.windows(2) {
+        let same = |y: &u32| row_sad_full(&pair[0], *y, &pair[1], *y) == 0;
+        top = (0..top).take_while(same).count() as u32;
+        bottom = (h - bottom..h).rev().take_while(same).count() as u32;
+    }
+    // Frames with no difference at all have no scrolling area to protect.
+    if top == h {
+        (0, 0)
+    } else {
+        (top, bottom)
+    }
+}
+
 // ── Seam finding ─────────────────────────────────────────────────────────────
 
 /// Find the best seam row within the overlap region where both frames are most
-/// pixel-similar.  Returns the cut row in next-frame coordinates.
-fn find_seam(prev: &RgbaImage, next: &RgbaImage, scroll: u32) -> u32 {
+/// pixel-similar.  Returns the cut row in next-frame coordinates, which is
+/// never inside the static `top` or `bottom` bands of either frame.
+fn find_seam(prev: &RgbaImage, next: &RgbaImage, scroll: u32, (top, bottom): (u32, u32)) -> u32 {
     let h = prev.height().min(next.height()) as usize;
     let s = scroll as usize;
-    let overlap = h.saturating_sub(s);
+    let top = top as usize;
+    let overlap = h.saturating_sub(s + top + bottom as usize);
     if overlap < 4 {
-        return 0;
+        return top as u32;
     }
 
     // Search the middle 80% of the overlap (avoid edges with capture artifacts).
@@ -209,10 +235,10 @@ fn find_seam(prev: &RgbaImage, next: &RgbaImage, scroll: u32) -> u32 {
     let search_start = margin.max(1);
     let search_end = (overlap - margin).min(overlap);
 
-    let mut best_row = search_start;
+    let mut best_row = top + search_start;
     let mut best_sad = u64::MAX;
 
-    for r in search_start..search_end {
+    for r in top + search_start..top + search_end {
         let sad = row_sad_full(prev, (s + r) as u32, next, r as u32);
         if sad < best_sad {
             best_sad = sad;
@@ -249,6 +275,9 @@ pub fn stitch_frames(frames: Vec<RgbaImage>) -> Result<RgbaImage> {
     });
     drop(samples);
 
+    let bands = static_bands(&frames);
+    eprintln!("  stitch: static top={} bottom={}", bands.0, bands.1);
+
     for i in 0..frames.len() - 1 {
         eprintln!("  stitch: --- frame {} -> {} ---", i + 1, i + 2);
 
@@ -260,7 +289,7 @@ pub fn stitch_frames(frames: Vec<RgbaImage>) -> Result<RgbaImage> {
                 fb as u32
             }) as usize;
 
-        let seam = find_seam(&frames[i], &frames[i + 1], scroll as u32) as usize;
+        let seam = find_seam(&frames[i], &frames[i + 1], scroll as u32, bands) as usize;
 
         scrolls.push(scroll);
         seams.push(seam);
@@ -436,7 +465,7 @@ mod tests {
         let prev = striped(64, height, 0);
         let next = striped(64, height, scroll);
 
-        let seam = find_seam(&prev, &next, scroll);
+        let seam = find_seam(&prev, &next, scroll, (0, 0));
         let overlap = height - scroll; // 70
         let margin = overlap / 10;     // 7
         assert!(seam >= margin, "seam {seam} below margin {margin}");
@@ -447,7 +476,7 @@ mod tests {
     fn seam_returns_zero_when_overlap_too_small() {
         let img = striped(64, 100, 0);
         // scroll = 98 → overlap = 2 < 4
-        assert_eq!(find_seam(&img, &img, 98), 0);
+        assert_eq!(find_seam(&img, &img, 98, (0, 0)), 0);
     }
 
     // ── stitch_frames ────────────────────────────────────────────────────────
@@ -501,6 +530,52 @@ mod tests {
                 "wrong colour at row {y}: got {} expected {expected_v}",
                 pixel[0]
             );
+        }
+    }
+
+    /// A window with a static header and footer around scrolling content, as in
+    /// an app with fixed column headings.  Blank rows appear in all three.
+    #[test]
+    fn stitch_keeps_static_header_and_footer_once() {
+        const W: u32 = 64;
+        // Every third row is blank white; the rest are unique.
+        fn page(rows: u32, tag: u8) -> RgbaImage {
+            RgbaImage::from_fn(W, rows, |x, y| {
+                if y % 3 == 0 {
+                    Rgba([255, 255, 255, 255])
+                } else {
+                    Rgba([(y % 251) as u8, (y / 251) as u8 * 40 + (x % 7) as u8, tag, 255])
+                }
+            })
+        }
+        let (header, body, footer) = (page(60, 10), page(600, 120), page(24, 230));
+        let window = 200;
+        let screen = |top: u32| {
+            RgbaImage::from_fn(W, 60 + window + 24, |x, y| {
+                if y < 60 {
+                    *header.get_pixel(x, y)
+                } else if y < 60 + window {
+                    *body.get_pixel(x, top + y - 60)
+                } else {
+                    *footer.get_pixel(x, y - 60 - window)
+                }
+            })
+        };
+
+        // Last step is shorter, as when the page reaches its bottom.
+        let tops = [0, 50, 100, 150, 200, 250, 300, 350, 400];
+        let result = stitch_frames(tops.iter().map(|&t| screen(t)).collect()).unwrap();
+
+        assert_eq!(result.height(), 60 + 600 + 24);
+        for (x, y, &px) in result.enumerate_pixels() {
+            let want = if y < 60 {
+                *header.get_pixel(x, y)
+            } else if y < 660 {
+                *body.get_pixel(x, y - 60)
+            } else {
+                *footer.get_pixel(x, y - 660)
+            };
+            assert_eq!(px, want, "wrong pixel at ({x}, {y})");
         }
     }
 }

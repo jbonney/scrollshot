@@ -68,7 +68,7 @@ Use `--capture-only` to save raw frames, then stitch later with `scrollshot -i .
 
 1. **Region selection** — A transparent overlay (layer-shell) lets you draw a rectangle over the area to capture.
 2. **Capture loop** — Scrolls down using virtual pointer events, waits for rendering, then captures via screencopy. Scroll speed and settle time are configurable via `--scroll-ticks` and `--scroll-delay`. Stops when content stops changing.
-3. **Stitching** — Detects scroll offsets between frames using row-by-row voting (every row in the previous frame is matched against the next frame; the most-voted offset wins). Cuts are placed at the row where both frames are most pixel-similar, hiding seam artifacts.
+3. **Stitching** — Detects scroll offsets between frames using row-by-row voting (every row in the previous frame is matched against the next frame; the most-voted offset wins). Rows that never move at the top or bottom of the region (fixed headers, footers) are kept once. Cuts are placed between them, at the row where both frames are most pixel-similar, hiding seam artifacts.
 
 ## Limitations
 
